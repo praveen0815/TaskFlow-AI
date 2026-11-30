@@ -18,7 +18,9 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import APIError
 from app.models import (
+    ApprovalRequest,
     AuditLog,
+    BackgroundJob,
     User,
     Workflow,
     WorkflowExecution,
@@ -33,6 +35,13 @@ from app.schemas.workflows import (
 )
 from app.services.tools.execution import execute_tool
 from app.services.tools.registry import ToolRegistry
+from app.services.approval import (
+    as_utc,
+    create_approval_request,
+    expire_approval,
+    revalidate_permission,
+    validate_untrusted_input,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -602,6 +611,7 @@ class WorkflowExecutionService:
         trigger_data: dict[str, Any],
         idempotency_key: str | None,
     ) -> WorkflowExecutionRead:
+        validate_untrusted_input(trigger_data)
         if db.scalar(
             select(User.id).where(User.id == user.id).with_for_update()
         ) is None:
@@ -806,7 +816,93 @@ class WorkflowExecutionService:
                 execution.checkpoint_data = checkpoint
                 _step_audit(db, user, execution, step, "workflow.step_waiting_approval")
                 self._pause(db, user, execution)
+                create_approval_request(
+                    db,
+                    user,
+                    execution,
+                    step_id,
+                    "workflow_approval_step",
+                    "high",
+                    {
+                        "reason": step_definition.approval.reason,
+                        "workflow_step": step_id,
+                    },
+                )
                 return
+
+            if step_definition.type == "action" and step_definition.tool:
+                validate_untrusted_input(step_definition.inputs)
+                registered = self.registry.get(step_definition.tool)
+                if registered is not None:
+                    revalidate_permission(
+                        db,
+                        user,
+                        self.registry,
+                        step_definition.tool,
+                    )
+                    risk = registered.metadata.risk_classification
+                    if risk == "restricted":
+                        step.status = "failed"
+                        step.error_code = "restricted_action"
+                        step.error_message = (
+                            "Restricted and financial actions are prohibited "
+                            "unless a separately authorized security integration exists."
+                        )
+                        step.completed_at = _utcnow()
+                        _step_audit(
+                            db,
+                            user,
+                            execution,
+                            step,
+                            "workflow.step_failed",
+                        )
+                        self._fail_execution(
+                            db,
+                            user,
+                            execution,
+                            step_rows,
+                            "restricted_action",
+                            step.error_message,
+                        )
+                        return
+                    if risk in {"moderate", "high"}:
+                        pending = db.scalar(
+                            select(ApprovalRequest).where(
+                                ApprovalRequest.workflow_execution_id == execution.id,
+                                ApprovalRequest.step_key == step_id,
+                                ApprovalRequest.status == "approved",
+                            )
+                        )
+                        if pending is None:
+                            step.status = "waiting_approval"
+                            step.started_at = step.started_at or _utcnow()
+                            step.output_data = {
+                                "required": True,
+                                "reason": f"The {risk} risk tool requires approval.",
+                                "tool": step_definition.tool,
+                            }
+                            execution.status = "paused"
+                            checkpoint = dict(execution.checkpoint_data)
+                            checkpoint["waiting_approval_step"] = step_id
+                            execution.checkpoint_data = checkpoint
+                            _step_audit(
+                                db,
+                                user,
+                                execution,
+                                step,
+                                "workflow.step_waiting_approval",
+                            )
+                            self._pause(db, user, execution)
+                            create_approval_request(
+                                db,
+                                user,
+                                execution,
+                                step_id,
+                                step_definition.tool,
+                                risk,
+                                {"tool": step_definition.tool},
+                            )
+                            return
 
             step.status = "ready"
             step.started_at = step.started_at or _utcnow()
@@ -1067,7 +1163,7 @@ class WorkflowExecutionService:
                 if remaining_after_failure <= 0:
                     raise
                 backoff = min(
-                    float(definition.retry.backoff_seconds),
+                    float(definition.retry.backoff_seconds) * (2 ** (attempt - 1)),
                     remaining_after_failure,
                 )
                 if backoff > 0 and not await self._delay_with_cancellation(
@@ -1272,14 +1368,50 @@ class WorkflowExecutionService:
         )
         if step is None:
             raise APIError(409, "approval_checkpoint_missing", "No approval checkpoint is pending.")
+        approval_request = db.scalar(
+            select(ApprovalRequest).where(
+                ApprovalRequest.workflow_execution_id == execution.id,
+                ApprovalRequest.step_key == step_id,
+                ApprovalRequest.status == "pending",
+            )
+        )
+        if approval_request is None:
+            raise APIError(
+                409,
+                "approval_request_missing",
+                "No pending approval request is bound to this execution step.",
+            )
+        if as_utc(approval_request.expires_at) <= _utcnow():
+            expire_approval(db, user, approval_request)
+            db.commit()
+            raise APIError(
+                410,
+                "approval_expired",
+                "The approval request has expired.",
+            )
         if approved:
-            step.status = "completed"
+            approval_request.status = "approved"
+            approval_request.reason = reason
+            approval_request.resolved_by_id = user.id
+            approval_request.resolved_at = _utcnow()
             step.output_data = {
                 "approved": True,
                 "approved_by": str(user.id),
                 "reason": reason,
             }
-            step.completed_at = _utcnow()
+            step_definition = WorkflowDefinition.model_validate(
+                db.get(WorkflowVersion, execution.workflow_version_id).definition
+            ).steps
+            step_is_action = any(
+                item.id == step_id and item.type == "action"
+                for item in step_definition
+            )
+            if step_is_action:
+                step.status = "ready"
+                step.completed_at = None
+            else:
+                step.status = "completed"
+                step.completed_at = _utcnow()
             execution.status = "queued"
             checkpoint = dict(execution.checkpoint_data)
             checkpoint.pop("waiting_approval_step", None)
@@ -1294,6 +1426,10 @@ class WorkflowExecutionService:
             order = _topological_order(definition)
             await self._run(db, user, execution, definition, order)
         else:
+            approval_request.status = "rejected"
+            approval_request.reason = reason
+            approval_request.resolved_by_id = user.id
+            approval_request.resolved_at = _utcnow()
             step.status = "failed"
             step.error_code = "approval_rejected"
             step.error_message = reason or "The approval request was rejected."
@@ -1355,6 +1491,32 @@ class WorkflowExecutionService:
                 step.status = "cancelled"
                 step.completed_at = _utcnow()
                 _step_audit(db, user, execution, step, "workflow.step_cancelled")
+            pending_approvals = db.scalars(
+                select(ApprovalRequest).where(
+                    ApprovalRequest.workflow_execution_id == execution.id,
+                    ApprovalRequest.status == "pending",
+                )
+            ).all()
+            for approval_request in pending_approvals:
+                approval_request.status = "cancelled"
+                approval_request.resolved_by_id = user.id
+                approval_request.resolved_at = _utcnow()
+            jobs = db.scalars(
+                select(BackgroundJob).where(
+                    BackgroundJob.workflow_execution_id == execution.id
+                )
+            ).all()
+            for job in jobs:
+                job.status = "cancelled"
+                job.error_code = "execution_cancelled"
+                job.error_message = "The execution was cancelled by its owner."
+            if jobs:
+                from app.celery_app import celery_app
+
+                celery_app.control.revoke(
+                    [job.job_key for job in jobs],
+                    terminate=True,
+                )
             _audit(db, user, execution, "workflow.execution_cancelled")
             db.commit()
         return _execution_read(db, execution)

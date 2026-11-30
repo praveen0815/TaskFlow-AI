@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     planning_model: str | None = Field(default=None, min_length=1, max_length=120)
     openai_api_key: SecretStr | None = Field(default=None, repr=False)
     anthropic_api_key: SecretStr | None = Field(default=None, repr=False)
+    celery_worker_concurrency: int = Field(default=4, ge=1, le=64)
 
     model_config = SettingsConfigDict(
         env_file=".env",

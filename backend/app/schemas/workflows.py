@@ -304,3 +304,109 @@ class WorkflowExecutionApprovalRequest(BaseModel):
 
     approved: bool
     reason: str | None = Field(default=None, max_length=500)
+
+
+class ApprovalRequestRead(BaseModel):
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+    id: UUID
+    workflow_id: UUID
+    workflow_execution_id: UUID
+    step_key: str
+    action_type: str
+    risk_classification: Literal[
+        "read-only",
+        "low",
+        "moderate",
+        "high",
+        "restricted",
+    ]
+    status: Literal["pending", "approved", "rejected", "expired", "cancelled"]
+    reason: str | None
+    details: JsonObject
+    expires_at: datetime
+    resolved_at: datetime | None
+    created_at: datetime
+
+
+class ApprovalRequestAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    approved: bool
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class ApprovalRequestListResponse(BaseModel):
+    data: list[ApprovalRequestRead]
+    pagination: Pagination
+
+
+class WorkflowScheduleCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+    schedule_type: Literal["one_time", "cron", "interval"]
+    timezone: str = Field(default="UTC", min_length=1, max_length=64)
+    cron_expression: str | None = Field(default=None, min_length=1, max_length=120)
+    interval_seconds: int | None = Field(default=None, ge=1, le=31536000)
+    run_at: datetime | None = None
+    trigger_data: JsonObject = Field(default_factory=dict, max_length=100)
+    enabled: bool = True
+    end_at: datetime | None = None
+
+
+class WorkflowScheduleUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    timezone: str | None = Field(default=None, min_length=1, max_length=64)
+    cron_expression: str | None = Field(default=None, min_length=1, max_length=120)
+    interval_seconds: int | None = Field(default=None, ge=1, le=31536000)
+    run_at: datetime | None = None
+    trigger_data: JsonObject | None = Field(default=None, max_length=100)
+    enabled: bool | None = None
+    end_at: datetime | None = None
+
+
+class WorkflowScheduleRead(BaseModel):
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+    id: UUID
+    workflow_id: UUID
+    name: str
+    schedule_type: Literal["one_time", "cron", "interval"]
+    timezone: str
+    cron_expression: str | None
+    interval_seconds: int | None
+    run_at: datetime | None
+    trigger_data: JsonObject
+    enabled: bool
+    status: Literal["enabled", "disabled", "completed"]
+    next_run_at: datetime | None
+    last_run_at: datetime | None
+    last_execution_id: UUID | None
+    end_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class WorkflowScheduleListResponse(BaseModel):
+    data: list[WorkflowScheduleRead]
+    pagination: Pagination
+
+
+class BackgroundJobRead(BaseModel):
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+    id: UUID
+    workflow_execution_id: UUID | None
+    job_key: str
+    task_name: str
+    status: Literal["queued", "running", "succeeded", "failed", "cancelled", "retrying"]
+    attempt_count: int
+    max_attempts: int
+    next_retry_at: datetime | None
+    error_code: str | None
+    error_message: str | None
+    created_at: datetime
+    updated_at: datetime

@@ -2,7 +2,7 @@
 
 ## Phase boundary
 
-Phase 1 created the web application and infrastructure foundation. Phase 2 added persistence models, migrations, and account/session authentication. Phase 3 added versioned workflow management. Phase 4 added declarative AI-assisted planning. Phase 5 adds a tool registry and standalone safe-tool invocation. Phase 6 adds a persisted, bounded workflow execution engine; scheduling, background workers, realtime events, and external connectors remain deferred.
+Phase 1 created the web application and infrastructure foundation. Phase 2 added persistence models, migrations, and account/session authentication. Phase 3 added versioned workflow management. Phase 4 added declarative AI-assisted planning. Phase 5 adds a tool registry and standalone safe-tool invocation. Phase 6 adds a persisted, bounded workflow execution engine. Phase 7 adds LangGraph-based multi-agent orchestration; scheduling, background workers, realtime events, and external connectors remain deferred.
 
 ## Component boundaries
 
@@ -15,7 +15,8 @@ Phase 1 created the web application and infrastructure foundation. Phase 2 added
 | Tool registry | Define tool contracts, permissions, risk, availability, and bounded execution | Seven safe built-ins, JSON Schema validation, permission checks, async timeouts, result normalization, audit hashes, and per-user execution records |
 | Tool integrations | Provide adapters to external services | Email, messaging, CRM, webhooks, external APIs, and document storage are declared as unavailable; adapter protocols are extension points only |
 | Execution engine | Run validated workflow steps, branches, retries, and cancellation | Published-version execution with durable step checkpoints, dependency scheduling, restricted conditions, registered-tool dispatch, timeouts, retries, failure branches, cancellation, idempotency, history, and stale-run recovery; runs inline in the API process |
-| Background workers | Isolate long-running work from API requests | Deferred; executions are currently bounded to five active minutes per API request |
+| Multi-agent orchestration | Coordinate planning, research, task, validation, and review handoffs | LangGraph coordinator state, typed agent inputs/outputs, bounded iteration and timeout controls, explicit handoffs, central-engine-only task dispatch, trace data, and agent audit records |
+| Background workers | Isolate long-running work from API requests | Celery Redis-backed workers, Celery beat schedule polling, persisted background job records, bounded retries, stable idempotency keys, and cancellation/recovery integration |
 | Approval management | Store approval requests and enforce sensitive-action gates | Approval steps persist a checkpoint and pause the execution; owners can approve or reject through the API |
 | Realtime events | Publish execution and approval state changes to clients | Deferred |
 | Data and infrastructure | PostgreSQL persistence and Redis-backed coordination/cache | PostgreSQL schema via Alembic; Redis-backed authentication rate limiting |

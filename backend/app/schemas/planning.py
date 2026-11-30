@@ -24,7 +24,13 @@ class ToolCatalogEntry(BaseModel):
     output_schema: dict[str, JsonValue]
     version: str = Field(min_length=1, max_length=40)
     permissions: tuple[str, ...]
-    risk_classification: Literal["low", "medium", "high"]
+    risk_classification: Literal[
+        "read-only",
+        "low",
+        "moderate",
+        "high",
+        "restricted",
+    ]
     timeout_seconds: int = Field(ge=1, le=60)
     availability_status: Literal["available", "unavailable"]
 

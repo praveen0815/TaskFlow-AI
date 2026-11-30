@@ -17,6 +17,7 @@ from app.models import AuditLog, NotificationDraft, ToolExecution, User
 from app.schemas.tools import ToolExecuteResult, ToolExecutionRead
 from app.services.tools.errors import ToolInputError
 from app.services.tools.registry import ToolContext, ToolRegistry
+from app.services.approval import validate_untrusted_input
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +89,7 @@ async def execute_tool(
     *,
     timeout_seconds: float | None = None,
 ) -> ToolExecuteResult:
+    validate_untrusted_input(arguments)
     registered = registry.get(name)
     if registered is None:
         raise APIError(404, "tool_not_found", "The requested tool is not registered.")
