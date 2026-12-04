@@ -42,6 +42,7 @@ from app.services.approval import (
     revalidate_permission,
     validate_untrusted_input,
 )
+from app.services.context import record_execution_context, record_step_context
 
 logger = logging.getLogger(__name__)
 
@@ -730,6 +731,7 @@ class WorkflowExecutionService:
             "workflow.execution_queued",
             step_count=len(steps),
         )
+        record_execution_context(db, user, execution)
         db.commit()
         await self._run(db, user, execution, definition, order)
         return _execution_read(db, execution)
@@ -974,6 +976,8 @@ class WorkflowExecutionService:
                     )
                     checkpoint["branch_results"] = branches
                     execution.checkpoint_data = checkpoint
+                record_step_context(db, user, execution, step)
+                record_execution_context(db, user, execution)
                 _step_audit(db, user, execution, step, "workflow.step_completed")
                 _persist_progress(db, execution)
                 if failure_target == step_id:
@@ -1001,6 +1005,8 @@ class WorkflowExecutionService:
             step.error_message = failure.message
             step.output_data = {"error_code": failure.code}
             step.completed_at = _utcnow()
+            record_step_context(db, user, execution, step)
+            record_execution_context(db, user, execution)
             _step_audit(db, user, execution, step, "workflow.step_failed")
             if execution.error_code is None:
                 execution.error_code = failure.code

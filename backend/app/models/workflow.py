@@ -3,6 +3,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     event,
@@ -425,3 +426,168 @@ class BackgroundJob(TimestampMixin, Base):
     next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error_code: Mapped[str | None] = mapped_column(String(80))
     error_message: Mapped[str | None] = mapped_column(Text)
+
+
+class WorkflowContext(TimestampMixin, Base):
+    __tablename__ = "workflow_contexts"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "workflow_id", name="uq_workflow_context_owner_workflow"),
+        Index("ix_workflow_contexts_owner", "owner_id"),
+        Index("ix_workflow_contexts_expires", "expires_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    owner_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    workflow_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("workflows.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    variables: Mapped[dict[str, Any]] = mapped_column(
+        JSON,
+        default=dict,
+        server_default=text("'{}'"),
+        nullable=False,
+    )
+    summary: Mapped[str] = mapped_column(Text, default="", server_default=text("''"), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ExecutionContext(TimestampMixin, Base):
+    __tablename__ = "execution_contexts"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "workflow_execution_id", name="uq_execution_context_owner_execution"),
+        Index("ix_execution_contexts_owner_workflow", "owner_id", "workflow_id"),
+        Index("ix_execution_contexts_expires", "expires_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    owner_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    workflow_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("workflows.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    workflow_execution_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("workflow_executions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    data: Mapped[dict[str, Any]] = mapped_column(
+        JSON,
+        default=dict,
+        server_default=text("'{}'"),
+        nullable=False,
+    )
+    summary: Mapped[str] = mapped_column(Text, default="", server_default=text("''"), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class StepContext(TimestampMixin, Base):
+    __tablename__ = "step_contexts"
+    __table_args__ = (
+        UniqueConstraint(
+            "owner_id",
+            "workflow_execution_id",
+            "step_key",
+            name="uq_step_context_owner_execution_step",
+        ),
+        Index("ix_step_contexts_owner_execution", "owner_id", "workflow_execution_id"),
+        Index("ix_step_contexts_expires", "expires_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    owner_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    workflow_execution_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("workflow_executions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    step_key: Mapped[str] = mapped_column(String(120), nullable=False)
+    input_data: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    output_data: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    summary: Mapped[str] = mapped_column(Text, default="", server_default=text("''"), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AgentConversationContext(TimestampMixin, Base):
+    __tablename__ = "agent_conversation_contexts"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "trace_id", name="uq_agent_context_owner_trace"),
+        Index("ix_agent_contexts_owner_workflow", "owner_id", "workflow_id"),
+        Index("ix_agent_contexts_expires", "expires_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    owner_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    workflow_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("workflows.id", ondelete="CASCADE"),
+    )
+    workflow_execution_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("workflow_executions.id", ondelete="SET NULL"),
+    )
+    trace_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    messages: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON,
+        default=list,
+        server_default=text("'[]'"),
+        nullable=False,
+    )
+    summary: Mapped[str] = mapped_column(Text, default="", server_default=text("''"), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class UserContextPreference(TimestampMixin, Base):
+    __tablename__ = "user_context_preferences"
+    __table_args__ = (
+        UniqueConstraint("owner_id", name="uq_user_context_preferences_owner"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    owner_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    memory_enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        default=True,
+        server_default=text("1"),
+        nullable=False,
+    )
+    retention_hours: Mapped[int] = mapped_column(
+        Integer,
+        default=168,
+        server_default=text("168"),
+        nullable=False,
+    )
+    max_context_entries: Mapped[int] = mapped_column(
+        Integer,
+        default=20,
+        server_default=text("20"),
+        nullable=False,
+    )
+    max_context_chars: Mapped[int] = mapped_column(
+        Integer,
+        default=32000,
+        server_default=text("32000"),
+        nullable=False,
+    )

@@ -6,10 +6,13 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "test": "vitest run",
     "preview": "vite preview"
   },
   "dependencies": {
     "@vitejs/plugin-react": "latest",
+    "@xyflow/react": "^13.0.3",
+    "lucide-react": "^1.84.0",
     "react": "latest",
     "react-dom": "latest",
     "react-router-dom": "latest"
@@ -20,6 +23,7 @@
     "@types/react-dom": "latest",
     "tailwindcss": "latest",
     "typescript": "latest",
-    "vite": "latest"
+    "vite": "latest",
+    "vitest": "^5.1.2"
   }
 }

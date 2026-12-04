@@ -14,8 +14,11 @@ from app.core.config import Settings
 from app.core.errors import APIError
 from app.main import create_app
 from app.models import (
+    AgentConversationContext,
     ApprovalRequest,
     Base,
+    ExecutionContext,
+    StepContext,
     WorkflowSchedule,
     ToolExecution,
     User,
@@ -28,6 +31,7 @@ from app.services.execution_engine import (
     WorkflowExecutionService,
     recover_interrupted_executions,
 )
+from app.services.context import record_agent_context
 from app.services.tools import (
     RegisteredTool,
     ToolRegistry,
@@ -940,3 +944,137 @@ def test_rejection_expiry_prompt_injection_and_restricted_bypass(execution_clien
         json={"approved": True, "reason": "Too late"},
     )
     assert expired_response.status_code == 410
+
+
+def test_phase10_workflow_execution_step_and_agent_context_isolation(execution_client):
+    client, engine, app = execution_client
+    owner_headers = register_user(client, "context-owner@example.com")
+    other_headers = register_user(client, "context-other@example.com")
+
+    workflow_id = create_published_workflow(
+        client,
+        owner_headers,
+        make_definition("Context workflow", [calculator_step("calculate", "6 * 7")]),
+    )
+
+    updated = client.put(
+        f"/api/v1/context/workflows/{workflow_id}",
+        headers=owner_headers,
+        json={"variables": {"region": "west"}, "summary": "Owner workflow variables."},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["data"]["variables"] == {"region": "west"}
+    assert client.get(
+        f"/api/v1/context/workflows/{workflow_id}",
+        headers=other_headers,
+    ).status_code == 404
+
+    rejected = client.put(
+        f"/api/v1/context/workflows/{workflow_id}",
+        headers=owner_headers,
+        json={"variables": {"api_key": "do-not-store"}},
+    )
+    assert rejected.status_code == 422
+    assert rejected.json()["error"]["code"] == "sensitive_context_rejected"
+
+    started = client.post(
+        f"/api/v1/workflows/{workflow_id}/executions",
+        headers=owner_headers,
+        json={"trigger_data": {"source": "context-test"}},
+    )
+    assert started.status_code == 201
+    execution_id = started.json()["data"]["id"]
+
+    execution_context = client.get(
+        f"/api/v1/context/workflows/{workflow_id}/executions/{execution_id}",
+        headers=owner_headers,
+    )
+    assert execution_context.status_code == 200
+    context_data = execution_context.json()["data"]
+    assert context_data["data"]["workflow_variables"] == {"region": "west"}
+    assert context_data["prior_steps"][0]["step_key"] == "calculate"
+    assert context_data["prior_steps"][0]["output_data"]["value"] == 42
+
+    step_context = client.get(
+        f"/api/v1/context/workflows/{workflow_id}/executions/{execution_id}/steps/calculate",
+        headers=owner_headers,
+    )
+    assert step_context.status_code == 200
+    assert step_context.json()["data"]["output_data"]["value"] == 42
+    assert client.get(
+        f"/api/v1/context/workflows/{workflow_id}/executions/{execution_id}",
+        headers=other_headers,
+    ).status_code == 404
+
+    preferences = client.patch(
+        "/api/v1/context/preferences",
+        headers=owner_headers,
+        json={"memory_enabled": False},
+    )
+    assert preferences.status_code == 200
+    assert preferences.json()["data"]["memory_enabled"] is False
+
+    with Session(engine) as db:
+        assert db.scalar(
+            select(ExecutionContext).where(
+                ExecutionContext.workflow_execution_id == UUID(execution_id)
+            )
+        ) is not None
+        assert db.scalar(
+            select(StepContext).where(StepContext.step_key == "calculate")
+        ) is not None
+
+
+def test_phase10_context_expiration_cleanup_and_agent_context(execution_client):
+    client, engine, app = execution_client
+    headers = register_user(client, "context-expiry@example.com")
+
+    preferences = client.patch(
+        "/api/v1/context/preferences",
+        headers=headers,
+        json={"retention_hours": 1, "max_context_entries": 3},
+    )
+    assert preferences.status_code == 200
+
+    workflow_id = create_published_workflow(
+        client,
+        headers,
+        make_definition("Agent context workflow", [calculator_step("value", "3 + 4")]),
+    )
+    trace_id = "phase10-agent-trace"
+    with Session(engine) as db:
+        user = db.scalar(
+            select(User).where(User.email == "context-expiry@example.com")
+        )
+        assert user is not None
+        record_agent_context(
+            db,
+            user,
+            trace_id,
+            UUID(workflow_id),
+            None,
+            [{"role": "coordinator", "status": "completed", "summary": "Test agent context."}],
+            "Test orchestration.",
+        )
+        db.commit()
+    agent_context = client.get(
+        f"/api/v1/context/agents/{trace_id}",
+        headers=headers,
+    )
+    assert agent_context.status_code == 200
+
+    with Session(engine) as db:
+        agent = db.scalar(
+            select(AgentConversationContext).where(
+                AgentConversationContext.owner_id == db.scalar(
+                    select(User.id).where(User.email == "context-expiry@example.com")
+                )
+            )
+        )
+        assert agent is not None
+        agent.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db.commit()
+
+    cleaned = client.post("/api/v1/context/cleanup", headers=headers)
+    assert cleaned.status_code == 200
+    assert cleaned.json()["data"]["removed"] >= 1

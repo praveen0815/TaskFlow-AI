@@ -3,9 +3,14 @@ from app.models.base import Base, TimestampMixin
 from app.models.identity import User, UserSession
 from app.models.tools import NotificationDraft, ToolExecution
 from app.models.workflow import (
+    AgentConversationContext,
+    ExecutionContext,
     ApprovalRequest,
     BackgroundJob,
+    StepContext,
+    UserContextPreference,
     Workflow,
+    WorkflowContext,
     WorkflowExecution,
     WorkflowSchedule,
     WorkflowStep,
@@ -13,6 +18,7 @@ from app.models.workflow import (
 )
 
 __all__ = [
+    "AgentConversationContext",
     "ApprovalRequest",
     "BackgroundJob",
     "AuditLog",
@@ -22,7 +28,11 @@ __all__ = [
     "UserSession",
     "NotificationDraft",
     "ToolExecution",
+    "ExecutionContext",
+    "StepContext",
+    "UserContextPreference",
     "Workflow",
+    "WorkflowContext",
     "WorkflowExecution",
     "WorkflowSchedule",
     "WorkflowStep",

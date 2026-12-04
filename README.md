@@ -1,5 +1,6 @@
 
-TaskFlow AI is a workflow automation and multi-agent orchestration platform. The repository contains Phases 1-9: application and authentication foundations, workflow management and planning, the safe tool registry, durable execution, human approvals, bounded LangGraph multi-agent orchestration, and Redis/Celery background scheduling.
+TaskFlow AI is a workflow automation and multi-agent orchestration platform. The backend implements Phases 1-9: application and authentication foundations, workflow management and planning, the safe tool registry, durable execution, human approvals, bounded LangGraph multi-agent orchestration, and Redis/Celery background scheduling. Phase 11 adds the authenticated React dashboard, workflow library and visual editor, AI draft review, execution history, approvals, schedules, integration catalog, and profile settings.
+Phase 10 adds owner-isolated workflow, execution, step and agent conversation memory, execution-history and prior-step retrieval, bounded context summarization, configurable retention, sensitive-value rejection, and explicit memory cleanup.
 
 ## Requirements
 
@@ -53,8 +54,11 @@ From the repository root:
 ```powershell
 python -m pytest -c backend\pyproject.toml backend\tests
 Set-Location frontend
+npm run test
 npm run build
 ```
+
+The frontend test command runs the API client tests with Vitest.
 
 ## API foundation
 
@@ -84,6 +88,8 @@ npm run build
 - `/docs` — interactive OpenAPI documentation.
 
 Set `PLANNING_PROVIDER` to `openai` or `anthropic`, configure the matching API key, and set `PLANNING_MODEL` to a model available to that provider. Planning fails explicitly when configuration or credentials are absent; there is no production mock-provider fallback. The planner selects only available tools from the runtime registry. Generated workflows are saved as unpublished drafts and are not executed.
+
+The frontend uses the authenticated `/api/v1` contracts directly. Workflow drafts are saved and published through the versioned workflow endpoints; execution, approval, schedule, profile, and tool-catalog screens use their corresponding backend endpoints. In the visual builder, Agent task is an available safe-tool action, Validation is a condition branch, and End is a visual-only marker because the current workflow API does not define persisted step types for agent orchestration, validation, or explicit end nodes. The integrations page reflects registry availability; the backend currently has no connector-configuration endpoint.
 
 The initial registry provides bounded arithmetic, date/time, text transformation, JSON processing, UTF-8 text extraction from user-provided TXT/Markdown/CSV/JSON bytes, owner-scoped workflow lookup, and private notification draft creation. Notification drafts are stored for review and never sent. Tool attempts and outcomes are recorded with input/output hashes; raw arguments and results are not copied into audit records. Per-user safe-tool permissions are seeded for built-in tools and enforced on every invocation. Email, messaging, CRM, webhook, external API, and document-storage entries are explicitly marked unavailable: they have no connected provider and cannot be executed.
 

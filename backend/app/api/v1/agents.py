@@ -16,6 +16,7 @@ from app.services.orchestration import MultiAgentOrchestrator
 from app.services.planning.providers import create_planning_provider
 from app.services.planning.graph import WorkflowPlanningGraph
 from app.services.workflows import get_workflow
+from app.services.context import record_agent_context
 
 
 router = APIRouter(prefix="/agents", tags=["agents"])
@@ -90,4 +91,23 @@ async def orchestrate(
         audit=audit,
     )
     result = await orchestrator.run(payload)
+    execution_id = result.workflow_execution_id
+    messages = [
+        {
+            "role": name,
+            "status": output.status,
+            "summary": output.summary,
+        }
+        for name, output in result.agent_outputs.items()
+    ]
+    record_agent_context(
+        db,
+        user,
+        result.trace_id,
+        payload.workflow_id,
+        execution_id,
+        messages,
+        result.summary,
+    )
+    db.commit()
     return OrchestrationResponse(data=result)

@@ -2,7 +2,8 @@
 
 ## Phase boundary
 
-Phase 1 created the web application and infrastructure foundation. Phase 2 added persistence models, migrations, and account/session authentication. Phase 3 added versioned workflow management. Phase 4 added declarative AI-assisted planning. Phase 5 adds a tool registry and standalone safe-tool invocation. Phase 6 adds a persisted, bounded workflow execution engine. Phase 7 adds LangGraph-based multi-agent orchestration; scheduling, background workers, realtime events, and external connectors remain deferred.
+Phases 1-9 deliver the web/API foundation, persistence and authentication, versioned workflow management, AI planning, the safe tool registry, durable workflow execution, multi-agent orchestration, human approvals, and Redis/Celery scheduling. Phase 11 adds the authenticated React/TypeScript workspace UI. Realtime events and live external connectors remain deferred.
+Phase 10 adds owner-isolated workflow memory, execution and step context, agent conversation context, user-configurable retention and size limits, sensitive-context rejection, expiration, and cleanup.
 
 ## Component boundaries
 
@@ -17,10 +18,11 @@ Phase 1 created the web application and infrastructure foundation. Phase 2 added
 | Execution engine | Run validated workflow steps, branches, retries, and cancellation | Published-version execution with durable step checkpoints, dependency scheduling, restricted conditions, registered-tool dispatch, timeouts, retries, failure branches, cancellation, idempotency, history, and stale-run recovery; runs inline in the API process |
 | Multi-agent orchestration | Coordinate planning, research, task, validation, and review handoffs | LangGraph coordinator state, typed agent inputs/outputs, bounded iteration and timeout controls, explicit handoffs, central-engine-only task dispatch, trace data, and agent audit records |
 | Background workers | Isolate long-running work from API requests | Celery Redis-backed workers, Celery beat schedule polling, persisted background job records, bounded retries, stable idempotency keys, and cancellation/recovery integration |
+| Workflow memory | Provide bounded, owner-isolated execution context | Workflow variables, execution and step context, agent conversation context, prior-step retrieval, configurable retention and size limits, sensitive-value rejection, and cleanup |
 | Approval management | Store approval requests and enforce sensitive-action gates | Approval steps persist a checkpoint and pause the execution; owners can approve or reject through the API |
 | Realtime events | Publish execution and approval state changes to clients | Deferred |
 | Data and infrastructure | PostgreSQL persistence and Redis-backed coordination/cache | PostgreSQL schema via Alembic; Redis-backed authentication rate limiting |
-| Frontend | Browser application, routes, reusable UI, and API access | React/TypeScript foundation |
+| Frontend | Browser application, routes, reusable UI, and API access | Authenticated dashboard, workflow library and React Flow builder, AI draft review, execution history/details, approvals, schedules, tool catalog, profile settings, and responsive navigation |
 
 ## Architecture diagram
 
@@ -52,7 +54,13 @@ flowchart LR
     Events --> Web
 ```
 
-The diagram describes intended boundaries, not all shipped behavior. Phases 1–6 provide the frontend, infrastructure, persistence, authentication, workflow management, AI planning, safe tool invocation, and bounded inline workflow execution. Agent orchestration, queued workers, scheduling, realtime events, and external integrations remain future modules.
+The diagram describes service boundaries, not that every path is realtime. Phases 1-9 provide the backend services and workers; Phase 11 provides the corresponding browser interface. Execution details are refreshed from persisted API state (there is no realtime event stream), and external connectors remain unavailable unless a provider is configured.
+
+## Phase 11 frontend contract
+
+The browser uses bearer access tokens in memory and the backend's HttpOnly refresh cookie for session restoration. Protected routes use the `/api/v1` auth, user, workflow, planning, execution, approval, schedule, and tool-catalog endpoints. Workflow definitions and lifecycle actions remain backend-authoritative; generated plans are shown as drafts for review before publication.
+
+The visual editor maps Agent task to an available safe-tool action and Validation to a condition branch. End is a canvas-only marker. The current backend workflow-step schema persists action, condition, approval, delay, and notification steps only, so the UI does not claim that agent orchestration, validation as a distinct runtime type, or explicit end nodes are executable workflow steps. The integrations page shows registry availability without offering a fake connector setup flow; no connector configuration API exists yet.
 
 ## Dependency and safety rules
 
