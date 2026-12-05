@@ -2,9 +2,13 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Path, Query, Request, status
+from celery.exceptions import CeleryError
+from kombu.exceptions import OperationalError
+import redis
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user, get_db
+from app.core.errors import APIError
 from app.models import User
 from app.schemas.planning import PlanningRequest, PlanningResponse
 from app.schemas.workflows import (
@@ -67,15 +71,38 @@ async def start_execution(
         Header(alias="Idempotency-Key", max_length=120),
     ] = None,
 ) -> WorkflowExecutionResponse:
-    execution = await WorkflowExecutionService(
+    service = WorkflowExecutionService(
         request.app.state.tool_registry,
-    ).start(
+    )
+    execution = await service.start(
         db,
         user,
         workflow_id,
         payload.trigger_data,
         idempotency_key,
+        run_inline=False,
     )
+    if execution.status == "queued":
+        dispatcher = request.app.state.workflow_task_dispatcher
+        try:
+            if dispatcher is not None:
+                dispatcher(user.id, execution.id)
+            else:
+                from app.tasks import execute_workflow_execution
+
+                execute_workflow_execution.apply_async(
+                    args=(str(user.id), str(execution.id)),
+                    task_id=f"workflow-execution:{execution.id}",
+                )
+        except (CeleryError, OperationalError, redis.exceptions.RedisError, OSError):
+            service.fail_queued_dispatch(db, user, workflow_id, execution.id)
+            raise APIError(
+                503,
+                "execution_worker_unavailable",
+                "The execution worker could not accept this run.",
+            ) from None
+        db.expire_all()
+        execution = get_execution(db, user, workflow_id, execution.id)
     return WorkflowExecutionResponse(data=execution)
 
 

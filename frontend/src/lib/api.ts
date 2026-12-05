@@ -88,6 +88,39 @@ export interface WorkflowExecution {
   }[];
 }
 
+export type WorkflowEventType =
+  | "workflow.created"
+  | "workflow.published"
+  | "execution.queued"
+  | "execution.started"
+  | "step.started"
+  | "step.completed"
+  | "step.failed"
+  | "agent.handoff"
+  | "approval.requested"
+  | "workflow.paused"
+  | "workflow.resumed"
+  | "workflow.completed"
+  | "workflow.failed"
+  | "workflow.cancelled";
+
+export interface WorkflowEvent {
+  id: number;
+  event_type: WorkflowEventType;
+  workflow_id: string;
+  execution_id: string | null;
+  correlation_id: string | null;
+  status: string | null;
+  step_id: string | null;
+  agent_execution_id: string | null;
+  agent_role: string | null;
+  from_agent: string | null;
+  to_agent: string | null;
+  approval_id: string | null;
+  error_code: string | null;
+  created_at: string;
+}
+
 export interface Approval {
   id: string;
   workflow_id: string;
@@ -186,6 +219,61 @@ export async function apiRequest<T>(
     );
   }
   return payload as T;
+}
+
+export async function readWorkflowEvents(
+  executionId: string,
+  lastEventId: string,
+  onEvent: (event: WorkflowEvent) => void,
+  signal: AbortSignal,
+): Promise<string> {
+  const headers = new Headers({ Accept: "text/event-stream" });
+  if (accessToken) headers.set("Authorization", `Bearer ${accessToken}`);
+  if (lastEventId) headers.set("Last-Event-ID", lastEventId);
+
+  const response = await fetch(
+    `${apiBaseUrl}/events/stream?execution_id=${encodeURIComponent(executionId)}`,
+    { headers, credentials: "include", signal },
+  );
+  if (!response.ok) {
+    throw new ApiError("Live execution updates could not be opened.", response.status);
+  }
+  if (!response.body) {
+    throw new ApiError("Live execution updates returned no stream.", response.status);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let cursor = lastEventId;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      let frameEnd = buffer.indexOf("\n\n");
+      while (frameEnd !== -1) {
+        const frame = buffer.slice(0, frameEnd);
+        buffer = buffer.slice(frameEnd + 2);
+        let frameId = "";
+        const data: string[] = [];
+        for (const line of frame.split(/\r?\n/)) {
+          if (line.startsWith("id:")) frameId = line.slice(3).trim();
+          else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+        }
+        if (data.length) {
+          const event = JSON.parse(data.join("\n")) as WorkflowEvent;
+          if (frameId) cursor = frameId;
+          onEvent(event);
+        }
+        frameEnd = buffer.indexOf("\n\n");
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return cursor;
 }
 
 export const jsonBody = (value: unknown) => JSON.stringify(value);

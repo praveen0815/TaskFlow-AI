@@ -181,6 +181,7 @@ class WorkflowExecution(TimestampMixin, Base):
     )
     idempotency_key: Mapped[str | None] = mapped_column(String(120))
     request_sha256: Mapped[str | None] = mapped_column(String(64))
+    correlation_id: Mapped[str | None] = mapped_column(String(64), index=True)
     trigger_data: Mapped[dict[str, Any]] = mapped_column(
         JSON,
         default=dict,

@@ -29,6 +29,7 @@ from app.services.planning.graph import WorkflowPlanningGraph
 
 
 AuditCallback = Callable[[AgentOutput, int, str], None]
+HandoffCallback = Callable[[HandoffTrace], None]
 
 
 class OrchestrationState(TypedDict, total=False):
@@ -57,9 +58,11 @@ class MultiAgentOrchestrator:
         tool_catalog: Sequence[ToolCatalogEntry] = (),
         task_runner: TaskRunner | None = None,
         audit: AuditCallback | None = None,
+        handoff: HandoffCallback | None = None,
         agents: dict[str, AgentProtocol] | None = None,
     ) -> None:
         self.audit = audit
+        self.handoff = handoff
         self.agents: dict[str, AgentProtocol] = {
             "planner": PlannerAgent(planning_graph),
             "research": ResearchAgent(tool_catalog),
@@ -227,15 +230,16 @@ class MultiAgentOrchestrator:
         from_agent: str,
     ) -> tuple[dict[str, Any], dict[str, str] | None]:
         started = time.perf_counter()
-        state["trace"].append(
-            self._record_handoff(
-                state,
-                from_agent,
-                role,
-                "started",
-                f"{role} agent started.",
-            )
+        handoff = self._record_handoff(
+            state,
+            from_agent,
+            role,
+            "started",
+            f"{role} agent started.",
         )
+        state["trace"].append(handoff)
+        if self.handoff:
+            self.handoff(handoff)
         try:
             result = await asyncio.wait_for(
                 self.agents[role].run(self._input(state)),
@@ -251,32 +255,34 @@ class MultiAgentOrchestrator:
                 0,
                 int((time.perf_counter() - started) * 1000),
             )
-            state["trace"].append(
-                self._record_handoff(
-                    state,
-                    from_agent,
-                    role,
-                    "completed",
-                    result.summary,
-                    duration_ms,
-                )
+            handoff = self._record_handoff(
+                state,
+                from_agent,
+                role,
+                "completed",
+                result.summary,
+                duration_ms,
             )
+            state["trace"].append(handoff)
+            if self.handoff:
+                self.handoff(handoff)
             state["agent_outputs"][role] = result
             if self.audit:
                 self.audit(result, state["iteration"], "completed")
             return {}, None
         except Exception as exc:
             duration_ms = max(0, int((time.perf_counter() - started) * 1000))
-            state["trace"].append(
-                self._record_handoff(
-                    state,
-                    from_agent,
-                    role,
-                    "failed",
-                    str(exc),
-                    duration_ms,
-                )
+            handoff = self._record_handoff(
+                state,
+                from_agent,
+                role,
+                "failed",
+                str(exc),
+                duration_ms,
             )
+            state["trace"].append(handoff)
+            if self.handoff:
+                self.handoff(handoff)
             output = AgentOutput(
                 role=role,
                 status="failed",

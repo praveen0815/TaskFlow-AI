@@ -1,4 +1,6 @@
 import asyncio
+import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from time import monotonic
 from uuid import UUID
@@ -9,7 +11,9 @@ from pydantic import SecretStr
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
+from starlette.requests import Request
 
+from app.api.v1.events import stream_events
 from app.core.config import Settings
 from app.core.errors import APIError
 from app.main import create_app
@@ -17,12 +21,14 @@ from app.models import (
     AgentConversationContext,
     ApprovalRequest,
     Base,
+    BackgroundJob,
     ExecutionContext,
     StepContext,
     WorkflowSchedule,
     ToolExecution,
     User,
     WorkflowExecution,
+    WorkflowEvent,
     WorkflowStep,
     WorkflowVersion,
 )
@@ -82,6 +88,35 @@ def execution_client():
         database_engine=engine,
         redis_client=MemoryRedis(),
     )
+
+    def run_execution_inline(owner_id: UUID, execution_id: UUID) -> None:
+        def execute() -> None:
+            with app.state.session_factory() as worker_db:
+                user = worker_db.get(User, owner_id)
+                job = worker_db.scalar(
+                    select(BackgroundJob).where(
+                        BackgroundJob.workflow_execution_id == execution_id,
+                    )
+                )
+                if user is None or job is None or job.status != "queued":
+                    return
+                job.status = "running"
+                job.attempt_count += 1
+                worker_db.commit()
+                result = asyncio.run(
+                    WorkflowExecutionService(app.state.tool_registry).run_queued(
+                        worker_db,
+                        user,
+                        execution_id,
+                    )
+                )
+                job.status = "failed" if result.status == "failed" else "succeeded"
+                worker_db.commit()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(execute).result()
+
+    app.state.workflow_task_dispatcher = run_execution_inline
     with TestClient(app) as client:
         yield client, engine, app
 
@@ -253,8 +288,186 @@ def test_execution_idempotency_history_and_owner_scoping(execution_client):
     assert invalid_key.json()["error"]["code"] == "invalid_idempotency_key"
 
 
+def test_execution_events_are_authorized_ordered_and_replayable(execution_client):
+    client, engine, _app = execution_client
+    owner_headers = register_user(client, "events-owner@example.com")
+    other_headers = register_user(client, "events-other@example.com")
+    workflow_id = create_published_workflow(
+        client,
+        owner_headers,
+        make_definition("Realtime events", [calculator_step("calculate", "2 + 3")]),
+    )
+    run = client.post(
+        f"/api/v1/workflows/{workflow_id}/executions",
+        headers=owner_headers,
+        json={"trigger_data": {"private": "do-not-broadcast-this"}},
+    ).json()["data"]
+
+    path = f"/api/v1/events/stream?execution_id={run['id']}"
+    response = client.get(path, headers=owner_headers)
+    assert response.status_code == 200
+    frames = [
+        frame
+        for frame in response.text.split("\n\n")
+        if frame.startswith("id: ")
+    ]
+    events = [
+        json.loads(next(line[6:] for line in frame.splitlines() if line.startswith("data: ")))
+        for frame in frames
+    ]
+    ids = [item["id"] for item in events]
+    event_types = [item["event_type"] for item in events]
+    assert ids == sorted(ids)
+    assert event_types == [
+        "execution.queued",
+        "execution.started",
+        "step.started",
+        "step.completed",
+        "workflow.completed",
+    ]
+    assert "do-not-broadcast-this" not in response.text
+    assert "output_data" not in response.text
+
+    resumed = client.get(
+        path,
+        headers={**owner_headers, "Last-Event-ID": str(ids[1])},
+    )
+    resumed_events = [
+        json.loads(next(line[6:] for line in frame.splitlines() if line.startswith("data: ")))
+        for frame in resumed.text.split("\n\n")
+        if frame.startswith("id: ")
+    ]
+    assert [item["id"] for item in resumed_events] == ids[2:]
+    assert client.get(path, headers=other_headers).status_code == 404
+
+    with Session(engine) as db:
+        workflow_events = db.scalars(
+            select(WorkflowEvent)
+            .where(WorkflowEvent.workflow_id == UUID(workflow_id))
+            .order_by(WorkflowEvent.id)
+        ).all()
+    assert [item.event_type for item in workflow_events[:2]] == [
+        "workflow.created",
+        "workflow.published",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_event_stream_stops_sending_after_session_revocation(execution_client):
+    client, engine, app = execution_client
+    headers = register_user(client, "revoked-stream@example.com")
+    app.state.workflow_task_dispatcher = lambda _owner_id, _execution_id: None
+    workflow_id = create_published_workflow(
+        client,
+        headers,
+        make_definition("Revoked stream", [calculator_step("calculate", "2 + 3")]),
+    )
+    run = client.post(
+        f"/api/v1/workflows/{workflow_id}/executions",
+        headers=headers,
+        json={"trigger_data": {}},
+    ).json()["data"]
+    execution_uuid = UUID(run["id"])
+    owner_uuid = UUID(
+        client.get("/api/v1/auth/me", headers=headers).json()["data"]["id"]
+    )
+
+    with Session(engine) as db:
+        db.add(
+            WorkflowEvent(
+                owner_id=owner_uuid,
+                workflow_id=UUID(workflow_id),
+                execution_id=execution_uuid,
+                event_type="execution.started",
+                status="running",
+            )
+        )
+        db.commit()
+
+    async def receive_request():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    request = Request(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/v1/events/stream",
+            "raw_path": b"/api/v1/events/stream",
+            "query_string": f"execution_id={run['id']}".encode(),
+            "headers": [
+                (b"authorization", headers["Authorization"].encode()),
+            ],
+            "client": ("testclient", 50000),
+            "server": ("testserver", 80),
+            "root_path": "",
+            "app": app,
+        },
+        receive=receive_request,
+    )
+    with Session(engine) as db:
+        owner = db.get(User, owner_uuid)
+        assert owner is not None
+        response = await stream_events(
+            request,
+            owner,
+            db,
+            execution_id=execution_uuid,
+            workflow_id=None,
+            after=0,
+            last_event_id=None,
+        )
+
+    iterator = response.body_iterator
+    first_event = await iterator.__anext__()
+    assert "execution.queued" in first_event
+
+    assert client.post("/api/v1/auth/logout").status_code == 200
+
+    with pytest.raises(StopAsyncIteration):
+        await iterator.__anext__()
+
+
+def test_execution_start_returns_queued_state_before_worker_runs(execution_client):
+    client, engine, app = execution_client
+    headers = register_user(client, "queued-events@example.com")
+    app.state.workflow_task_dispatcher = lambda _owner_id, _execution_id: None
+    workflow_id = create_published_workflow(
+        client,
+        headers,
+        make_definition("Queued run", [calculator_step("calculate", "2 + 3")]),
+    )
+
+    response = client.post(
+        f"/api/v1/workflows/{workflow_id}/executions",
+        headers=headers,
+        json={"trigger_data": {}},
+    )
+
+    assert response.status_code == 201
+    assert response.json()["data"]["status"] == "queued"
+    assert response.json()["data"]["steps"][0]["status"] == "pending"
+    with Session(engine) as db:
+        job = db.scalar(
+            select(BackgroundJob).where(
+                BackgroundJob.workflow_execution_id == UUID(response.json()["data"]["id"])
+            )
+        )
+        event_types = list(
+            db.scalars(
+                select(WorkflowEvent.event_type)
+                .where(WorkflowEvent.execution_id == UUID(response.json()["data"]["id"]))
+                .order_by(WorkflowEvent.id)
+            ).all()
+        )
+    assert job is not None and job.status == "queued"
+    assert event_types == ["execution.queued"]
+
+
 def test_approval_pauses_resumes_and_cancel_is_idempotent(execution_client):
-    client, _, _app = execution_client
+    client, engine, _app = execution_client
     headers = register_user(client, "execution-approval@example.com")
     workflow_id = create_published_workflow(
         client,
@@ -292,6 +505,17 @@ def test_approval_pauses_resumes_and_cancel_is_idempotent(execution_client):
     assert approved.status_code == 200
     assert approved.json()["data"]["status"] == "completed"
     assert approved.json()["data"]["steps"][0]["output_data"]["approved"] is True
+    with Session(engine) as db:
+        approval_events = list(
+            db.scalars(
+                select(WorkflowEvent.event_type)
+                .where(WorkflowEvent.execution_id == UUID(execution_id))
+                .order_by(WorkflowEvent.id)
+            ).all()
+        )
+    assert approval_events.index("workflow.paused") < approval_events.index("approval.requested")
+    assert "workflow.resumed" in approval_events
+    assert approval_events[-1] == "workflow.completed"
 
     second_workflow_id = create_published_workflow(
         client,

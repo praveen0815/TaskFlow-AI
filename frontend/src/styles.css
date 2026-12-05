@@ -464,13 +464,19 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .table-workflow { display: flex; min-width: 0; align-items: center; gap: 8px; }
 .table-workflow strong { overflow: hidden; color: #cedbe8; font-size: 9px; font-weight: 580; text-overflow: ellipsis; white-space: nowrap; }
 .workflow-mini { display: grid; width: 25px; height: 25px; flex: 0 0 auto; place-items: center; border-radius: 7px; background: rgba(49, 147, 165, .13); color: #72d7df; }
-.execution-summary-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 13px; }
+.execution-summary-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 13px; }
 .run-summary-card { min-width: 0; padding: 14px; }
 .run-summary-card > small { display: block; margin-bottom: 12px; color: #70849c; font-size: 8px; font-weight: 720; letter-spacing: 1px; }
 .run-summary-card > strong { color: #e2ebf5; font-size: 22px; font-weight: 610; }
 .run-summary-card > strong i { margin-left: 3px; color: #8094aa; font-size: 11px; font-style: normal; }
 .run-summary-card p { margin: 9px 0 0; color: #8395aa; font-size: 9px; line-height: 1.6; }
 .run-summary-card pre { max-height: 120px; overflow: auto; margin: 0; padding: 8px; border: 1px solid #20324a; border-radius: 6px; background: #081524; }
+.current-step-value { display: block; overflow: hidden; font-size: 15px !important; text-overflow: ellipsis; white-space: nowrap; }
+.event-connection { display: inline-flex; align-items: center; gap: 6px; color: #8296ab; font-size: 9px; text-transform: capitalize; }
+.event-connection > span { width: 6px; height: 6px; border-radius: 50%; background: #8190a3; }
+.connection-live > span { background: #5bd49a; box-shadow: 0 0 8px rgba(91, 212, 154, .45); }
+.connection-reconnecting > span, .connection-connecting > span { background: #e4b85e; }
+.connection-disconnected > span { background: #e87e8a; }
 .timeline-panel { padding: 17px; }
 .timeline-panel > .panel-heading { margin-bottom: 15px; }
 .timeline-count { color: #8094aa; font-size: 9px; }
@@ -493,6 +499,17 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .checkpoint-details summary { width: max-content; color: #6dd0dc; cursor: pointer; }
 .checkpoint-details pre { max-height: 200px; overflow: auto; padding: 9px; border: 1px solid #23354a; border-radius: 6px; background: #081524; }
 .timeline-times { display: flex; flex-wrap: wrap; gap: 11px; margin-top: 7px; color: #677c93; font-size: 8px; }
+.live-events-panel { padding: 17px; }
+.live-events-panel > .panel-heading { margin-bottom: 12px; }
+.live-event-list { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+.live-event-list li { display: flex; min-width: 0; align-items: center; gap: 10px; padding: 10px 4px; border-top: 1px solid rgba(132, 158, 188, .08); }
+.live-event-dot { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: #54c9d8; }
+.event-failed, .event-cancelled { background: #e87e8a; }
+.event-paused, .event-requested { background: #e4b85e; }
+.event-completed, .event-resumed, .event-published { background: #5bd49a; }
+.live-event-list li > div { display: grid; min-width: 0; flex: 1; gap: 4px; }
+.live-event-list strong { overflow: hidden; color: #c9d7e5; font-size: 9px; font-weight: 590; text-overflow: ellipsis; text-transform: capitalize; white-space: nowrap; }
+.live-event-list small { overflow: hidden; color: #72879e; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
 .approval-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .approval-card { min-width: 0; padding: 16px; }
 .approval-card-head { display: flex; align-items: center; gap: 8px; }

@@ -92,6 +92,7 @@ def create_app(
     app.state.settings = app_settings
     app.state.planning_provider = planning_provider
     app.state.tool_registry = tool_registry or create_default_tool_registry()
+    app.state.workflow_task_dispatcher = None
     app.include_router(api_router, prefix="/api/v1")
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)
     app.add_exception_handler(RequestValidationError, validation_exception_handler)

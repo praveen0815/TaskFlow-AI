@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -14,10 +14,12 @@ import { Link, useParams } from "react-router-dom";
 import {
   apiRequest,
   jsonBody,
+  readWorkflowEvents,
   type Approval,
   type Page,
   type Schedule,
   type Workflow,
+  type WorkflowEvent,
   type WorkflowExecution,
 } from "../lib/api";
 import { EmptyState, ErrorState, LoadingState, PageHeader, StatusPill } from "../components/UI";
@@ -97,6 +99,12 @@ function ExecutionDetailPage() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [events, setEvents] = useState<WorkflowEvent[]>([]);
+  const [streamStatus, setStreamStatus] = useState("connecting");
+  const [clock, setClock] = useState(Date.now());
+  const cursorRef = useRef("");
+  const snapshotAtRef = useRef(Date.now());
+  const executionStatusRef = useRef<WorkflowExecution["status"] | null>(null);
 
   const refresh = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -107,6 +115,8 @@ function ExecutionDetailPage() {
         apiRequest<{ data: Workflow }>(`/workflows/${workflowId}`),
       ]);
       setExecution(run.data);
+      executionStatusRef.current = run.data.status;
+      snapshotAtRef.current = Date.now();
       setWorkflow(definition.data);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not load execution.");
@@ -116,11 +126,68 @@ function ExecutionDetailPage() {
   }, [executionId, workflowId]);
 
   useEffect(() => { void refresh(); }, [refresh]);
+
   useEffect(() => {
-    if (!execution || !["queued", "running", "paused"].includes(execution.status)) return;
-    const timer = window.setInterval(() => { void refresh(true); }, 5000);
+    setEvents([]);
+    cursorRef.current = "";
+  }, [executionId]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setClock(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [execution?.status, refresh]);
+  }, []);
+
+  useEffect(() => {
+    if (!execution || !["queued", "running", "paused"].includes(execution.status)) {
+      if (execution) setStreamStatus("complete");
+      return;
+    }
+
+    const controller = new AbortController();
+    let active = true;
+    let retryDelay = 500;
+    async function connect() {
+      while (active && !controller.signal.aborted) {
+        try {
+          setStreamStatus(cursorRef.current ? "reconnecting" : "connecting");
+          cursorRef.current = await readWorkflowEvents(
+            executionId,
+            cursorRef.current,
+            (event) => {
+              setEvents((current) => current.some((item) => item.id === event.id)
+                ? current
+                : [...current, event]);
+              setStreamStatus("live");
+              void refresh(true);
+            },
+            controller.signal,
+          );
+          if (!active) return;
+          await refresh(true);
+          if (!active) return;
+          if (executionStatusRef.current && !["queued", "running", "paused"].includes(executionStatusRef.current)) {
+            setStreamStatus("complete");
+            return;
+          }
+          setStreamStatus("reconnecting");
+        } catch (caught) {
+          if (!active || controller.signal.aborted) return;
+          if (caught instanceof Error && "status" in caught && [401, 403, 404].includes(Number(caught.status))) {
+            setStreamStatus("disconnected");
+            return;
+          }
+          setStreamStatus("reconnecting");
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, retryDelay));
+        retryDelay = Math.min(retryDelay * 2, 5000);
+      }
+    }
+    void connect();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [execution?.status, executionId, refresh]);
 
   async function cancel() {
     setBusy(true);
@@ -128,6 +195,8 @@ function ExecutionDetailPage() {
     try {
       const result = await apiRequest<{ data: WorkflowExecution }>(`/workflows/${workflowId}/executions/${executionId}/cancel`, { method: "POST" });
       setExecution(result.data);
+      executionStatusRef.current = result.data.status;
+      snapshotAtRef.current = Date.now();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not cancel this execution.");
     } finally {
@@ -137,20 +206,40 @@ function ExecutionDetailPage() {
 
   if (loading) return <div className="page-content"><LoadingState label="Loading live execution..." /></div>;
   const canCancel = execution && ["queued", "running", "paused"].includes(execution.status);
+  const currentStep = execution?.steps.find((step) => ["running", "ready", "waiting_approval"].includes(step.status));
+  const currentStepName = currentStep
+    ? workflow?.steps.find((step) => step.id === currentStep.step_key)?.name ?? currentStep.step_key
+    : execution?.status === "queued" ? "Waiting for worker" : "No active step";
+  const approvalEvent = [...events].reverse().find((event) => (
+    event.event_type === "approval.requested" || event.event_type === "workflow.resumed"
+  ));
+  const approvalStatus = execution?.error_code === "approval_rejected"
+    ? "rejected"
+    : approvalEvent?.event_type === "approval.requested"
+      ? "pending"
+      : approvalEvent?.status ?? "none";
+  const duration = execution
+    ? execution.active_duration_seconds + (
+      execution.status === "running"
+        ? Math.max(0, (clock - snapshotAtRef.current) / 1000)
+        : 0
+    )
+    : 0;
 
   return (
     <div className="page-content">
       {workflow && execution && <>
         <Link to={`/workflows/${workflowId}`} className="back-link"><ArrowLeft size={15} />{workflow.name}</Link>
-        <PageHeader eyebrow={`EXECUTION | VERSION ${execution.workflow_version}`} title="Live execution details" description={`Started ${formatDate(execution.created_at)} | ${execution.id}`} action={<div className="detail-actions"><StatusPill status={execution.status} />{canCancel && <button className="button button-danger" type="button" disabled={busy} onClick={() => void cancel()}>{busy ? "Cancelling..." : "Cancel execution"}</button>}<button className="button button-secondary" type="button" onClick={() => void refresh()}><RefreshCw size={15} />Refresh</button></div>} />
+        <PageHeader eyebrow={`EXECUTION | VERSION ${execution.workflow_version}`} title="Live execution details" description={`Started ${formatDate(execution.created_at)} | ${execution.id}`} action={<div className="detail-actions"><span className={`event-connection connection-${streamStatus}`}><span />{streamStatus === "complete" ? "Complete" : streamStatus === "live" ? "Live" : streamStatus === "disconnected" ? "Disconnected" : "Reconnecting"}</span><StatusPill status={execution.status} />{canCancel && <button className="button button-danger" type="button" disabled={busy} onClick={() => void cancel()}>{busy ? "Cancelling..." : "Cancel execution"}</button>}<button className="button button-secondary" type="button" onClick={() => void refresh()}><RefreshCw size={15} />Refresh</button></div>} />
         {error && <ErrorState message={error} retry={() => void refresh()} />}
         <section className="execution-summary-grid">
           <div className="panel run-summary-card"><small>STATUS</small><StatusPill status={execution.status} /><p>{execution.error_message ?? (execution.status === "running" ? "The workflow is currently processing." : execution.status === "paused" ? "Waiting for a human approval." : execution.status === "completed" ? "All workflow steps completed." : "Execution status from the backend.")}</p></div>
-          <div className="panel run-summary-card"><small>ACTIVE DURATION</small><strong>{execution.active_duration_seconds.toFixed(1)}<i>s</i></strong><p>Time spent in active execution.</p></div>
+          <div className="panel run-summary-card"><small>CURRENT STEP</small><strong className="current-step-value">{currentStepName}</strong><p>Approval: {approvalStatus}</p></div>
+          <div className="panel run-summary-card"><small>ACTIVE DURATION</small><strong>{duration.toFixed(1)}<i>s</i></strong><p>Time spent in active execution.</p></div>
           <div className="panel run-summary-card"><small>TRIGGER DATA</small><pre>{JSON.stringify(execution.trigger_data, null, 2)}</pre></div>
         </section>
         <section className="panel timeline-panel">
-          <div className="panel-heading"><div><h2>Step timeline</h2><p>Persisted checkpoints from the execution engine | refreshes every 5 seconds while active</p></div><span className="timeline-count">{execution.steps.length} steps</span></div>
+          <div className="panel-heading"><div><h2>Step timeline</h2><p>Live updates from persisted workflow and agent events</p></div><span className="timeline-count">{execution.steps.length} steps</span></div>
           {execution.steps.length ? <div className="execution-timeline">
             {execution.steps.map((step, index) => {
               const definition = workflow.steps.find((item) => item.id === step.step_key);
@@ -166,10 +255,28 @@ function ExecutionDetailPage() {
             })}
           </div> : <EmptyState title="No step checkpoints" description="This execution has not persisted step details yet." />}
         </section>
+        <section className="panel live-events-panel">
+          <div className="panel-heading"><div><h2>Execution activity</h2><p>Ordered events from the workflow engine</p></div><span className="timeline-count">{events.length} events</span></div>
+          {events.length ? <ol className="live-event-list">
+            {events.map((event) => <li key={event.id}>
+              <span className={`live-event-dot event-${event.event_type.split(".").pop()}`} />
+              <div><strong>{eventLabel(event)}</strong><small>{event.step_id ? `Step ${event.step_id} | ` : ""}{event.agent_role ? `Agent ${event.agent_role} | ` : ""}{formatDate(event.created_at)}</small></div>
+              {event.status && <StatusPill status={event.status} />}
+            </li>)}
+          </ol> : <EmptyState title="Waiting for workflow events" description="Persisted execution events will appear here as the engine advances." />}
+        </section>
       </>}
       {error && !execution && <ErrorState message={error} retry={() => void refresh()} />}
     </div>
   );
+}
+
+function eventLabel(event: WorkflowEvent) {
+  if (event.event_type === "agent.handoff") {
+    return `${event.from_agent ?? "Agent"} handed off to ${event.to_agent ?? event.agent_role ?? "agent"}`;
+  }
+  if (event.event_type === "approval.requested") return "Approval requested";
+  return event.event_type.replaceAll(".", " ");
 }
 
 function ApprovalsPage() {

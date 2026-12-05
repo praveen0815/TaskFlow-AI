@@ -54,17 +54,19 @@ def test_liveness_is_available_without_dependency_probes():
     assert response.json() == {"status": "ok"}
 
 
-def test_readiness_reports_healthy_dependencies():
+def test_readiness_reports_healthy_dependencies(monkeypatch):
+    monkeypatch.setattr("app.api.v1.health.is_worker_ready", lambda: True)
     response = make_client().get("/api/v1/health/ready")
 
     assert response.status_code == 200
     assert response.json() == {
         "status": "ready",
-        "checks": {"database": "ok", "redis": "ok"},
+        "checks": {"database": "ok", "redis": "ok", "worker": "ok"},
     }
 
 
-def test_readiness_returns_service_unavailable_when_a_dependency_is_down():
+def test_readiness_returns_service_unavailable_when_a_dependency_is_down(monkeypatch):
+    monkeypatch.setattr("app.api.v1.health.is_worker_ready", lambda: False)
     response = make_client(
         database_engine=UnavailableDatabase(),
         redis_client=UnavailableRedis(),
@@ -73,8 +75,20 @@ def test_readiness_returns_service_unavailable_when_a_dependency_is_down():
     assert response.status_code == 503
     assert response.json() == {
         "status": "not_ready",
-        "checks": {"database": "unavailable", "redis": "unavailable"},
+        "checks": {
+            "database": "unavailable",
+            "redis": "unavailable",
+            "worker": "unavailable",
+        },
     }
+
+
+def test_worker_health_reports_worker_availability(monkeypatch):
+    monkeypatch.setattr("app.api.v1.health.is_worker_ready", lambda: True)
+    response = make_client().get("/api/v1/health/worker")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready", "checks": {"worker": "ok"}}
 
 
 def test_http_errors_use_the_shared_error_shape():

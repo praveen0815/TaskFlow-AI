@@ -43,6 +43,7 @@ from app.services.approval import (
     validate_untrusted_input,
 )
 from app.services.context import record_execution_context, record_step_context
+from app.services.events import correlation_id_for, record_workflow_event
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +173,16 @@ def _finish(
     execution.error_message = error_message or execution.error_message
     execution.completed_at = now
     _audit(db, user, execution, f"workflow.execution_{result}")
+    record_workflow_event(
+        db,
+        owner_id=user.id,
+        workflow_id=execution.workflow_id,
+        execution_id=execution.id,
+        correlation_id=execution.correlation_id,
+        event_type="workflow.completed" if result == "completed" else "workflow.failed",
+        status=result,
+        error_code=execution.error_code,
+    )
     db.commit()
 
 
@@ -611,6 +622,8 @@ class WorkflowExecutionService:
         workflow_id: UUID,
         trigger_data: dict[str, Any],
         idempotency_key: str | None,
+        *,
+        run_inline: bool = True,
     ) -> WorkflowExecutionRead:
         validate_untrusted_input(trigger_data)
         if db.scalar(
@@ -702,6 +715,7 @@ class WorkflowExecutionService:
             status="queued",
             idempotency_key=key,
             request_sha256=request_hash,
+            correlation_id=correlation_id_for(key),
             trigger_data=trigger_data,
             checkpoint_data={
                 "step_order": order,
@@ -731,9 +745,104 @@ class WorkflowExecutionService:
             "workflow.execution_queued",
             step_count=len(steps),
         )
+        record_workflow_event(
+            db,
+            owner_id=user.id,
+            workflow_id=workflow.id,
+            execution_id=execution.id,
+            correlation_id=execution.correlation_id,
+            event_type="execution.queued",
+            status="queued",
+        )
         record_execution_context(db, user, execution)
+        if not run_inline:
+            db.add(
+                BackgroundJob(
+                    owner_id=user.id,
+                    workflow_execution_id=execution.id,
+                    job_key=f"workflow-execution:{execution.id}",
+                    task_name="app.tasks.execute_workflow_execution",
+                    status="queued",
+                    max_attempts=1,
+                )
+            )
         db.commit()
+        if run_inline:
+            await self._run(db, user, execution, definition, order)
+        return _execution_read(db, execution)
+
+    async def run_queued(
+        self,
+        db: Session,
+        user: User,
+        execution_id: UUID,
+    ) -> WorkflowExecutionRead:
+        execution = db.scalar(
+            select(WorkflowExecution)
+            .where(
+                WorkflowExecution.id == execution_id,
+                WorkflowExecution.owner_id == user.id,
+            )
+            .with_for_update()
+        )
+        if execution is None:
+            raise APIError(404, "workflow_execution_not_found", "Workflow execution not found.")
+        if execution.status != "queued":
+            return _execution_read(db, execution)
+
+        version = db.get(WorkflowVersion, execution.workflow_version_id)
+        if version is None:
+            raise APIError(
+                409,
+                "workflow_version_missing",
+                "The workflow version associated with this execution was not found.",
+            )
+        definition = WorkflowDefinition.model_validate(version.definition)
+        order = _topological_order(definition)
         await self._run(db, user, execution, definition, order)
+        return _execution_read(db, execution)
+
+    def fail_queued_dispatch(
+        self,
+        db: Session,
+        user: User,
+        workflow_id: UUID,
+        execution_id: UUID,
+    ) -> WorkflowExecutionRead:
+        execution = _owned_execution(
+            db,
+            user,
+            workflow_id,
+            execution_id,
+            for_update=True,
+        )
+        if execution.status == "queued":
+            execution.status = "failed"
+            execution.error_code = "worker_unavailable"
+            execution.error_message = "The execution worker could not accept this run."
+            execution.completed_at = _utcnow()
+            execution.heartbeat_at = execution.completed_at
+            job = db.scalar(
+                select(BackgroundJob).where(
+                    BackgroundJob.workflow_execution_id == execution.id,
+                )
+            )
+            if job is not None:
+                job.status = "failed"
+                job.error_code = execution.error_code
+                job.error_message = execution.error_message
+            _audit(db, user, execution, "workflow.execution_worker_unavailable")
+            record_workflow_event(
+                db,
+                owner_id=user.id,
+                workflow_id=execution.workflow_id,
+                execution_id=execution.id,
+                correlation_id=execution.correlation_id,
+                event_type="workflow.failed",
+                status="failed",
+                error_code=execution.error_code,
+            )
+            db.commit()
         return _execution_read(db, execution)
 
     async def _run(
@@ -753,6 +862,15 @@ class WorkflowExecutionService:
         execution.run_started_at = now
         execution.heartbeat_at = now
         _audit(db, user, execution, "workflow.execution_started")
+        record_workflow_event(
+            db,
+            owner_id=user.id,
+            workflow_id=execution.workflow_id,
+            execution_id=execution.id,
+            correlation_id=execution.correlation_id,
+            event_type="execution.started",
+            status="running",
+        )
         db.commit()
 
         step_definitions = {step.id: step for step in definition.steps}
@@ -817,8 +935,18 @@ class WorkflowExecutionService:
                 checkpoint["waiting_approval_step"] = step_id
                 execution.checkpoint_data = checkpoint
                 _step_audit(db, user, execution, step, "workflow.step_waiting_approval")
+                record_workflow_event(
+                    db,
+                    owner_id=user.id,
+                    workflow_id=execution.workflow_id,
+                    execution_id=execution.id,
+                    correlation_id=execution.correlation_id,
+                    event_type="step.started",
+                    status="waiting_approval",
+                    step_id=step.step_key,
+                )
                 self._pause(db, user, execution)
-                create_approval_request(
+                approval_request = create_approval_request(
                     db,
                     user,
                     execution,
@@ -830,6 +958,18 @@ class WorkflowExecutionService:
                         "workflow_step": step_id,
                     },
                 )
+                record_workflow_event(
+                    db,
+                    owner_id=user.id,
+                    workflow_id=execution.workflow_id,
+                    execution_id=execution.id,
+                    correlation_id=execution.correlation_id,
+                    event_type="approval.requested",
+                    status=approval_request.status,
+                    step_id=step_id,
+                    approval_id=approval_request.id,
+                )
+                db.commit()
                 return
 
             if step_definition.type == "action" and step_definition.tool:
@@ -857,6 +997,17 @@ class WorkflowExecutionService:
                             execution,
                             step,
                             "workflow.step_failed",
+                        )
+                        record_workflow_event(
+                            db,
+                            owner_id=user.id,
+                            workflow_id=execution.workflow_id,
+                            execution_id=execution.id,
+                            correlation_id=execution.correlation_id,
+                            event_type="step.failed",
+                            status="failed",
+                            step_id=step.step_key,
+                            error_code=step.error_code,
                         )
                         self._fail_execution(
                             db,
@@ -894,8 +1045,18 @@ class WorkflowExecutionService:
                                 step,
                                 "workflow.step_waiting_approval",
                             )
+                            record_workflow_event(
+                                db,
+                                owner_id=user.id,
+                                workflow_id=execution.workflow_id,
+                                execution_id=execution.id,
+                                correlation_id=execution.correlation_id,
+                                event_type="step.started",
+                                status="waiting_approval",
+                                step_id=step.step_key,
+                            )
                             self._pause(db, user, execution)
-                            create_approval_request(
+                            approval_request = create_approval_request(
                                 db,
                                 user,
                                 execution,
@@ -904,6 +1065,18 @@ class WorkflowExecutionService:
                                 risk,
                                 {"tool": step_definition.tool},
                             )
+                            record_workflow_event(
+                                db,
+                                owner_id=user.id,
+                                workflow_id=execution.workflow_id,
+                                execution_id=execution.id,
+                                correlation_id=execution.correlation_id,
+                                event_type="approval.requested",
+                                status=approval_request.status,
+                                step_id=step_id,
+                                approval_id=approval_request.id,
+                            )
+                            db.commit()
                             return
 
             step.status = "ready"
@@ -911,6 +1084,16 @@ class WorkflowExecutionService:
             _persist_progress(db, execution)
             step.status = "running"
             _step_audit(db, user, execution, step, "workflow.step_started")
+            record_workflow_event(
+                db,
+                owner_id=user.id,
+                workflow_id=execution.workflow_id,
+                execution_id=execution.id,
+                correlation_id=execution.correlation_id,
+                event_type="step.started",
+                status="running",
+                step_id=step.step_key,
+            )
             _persist_progress(db, execution)
 
             try:
@@ -957,6 +1140,16 @@ class WorkflowExecutionService:
                     step.output_data = output
                     step.completed_at = _utcnow()
                     _step_audit(db, user, execution, step, "workflow.step_completed")
+                    record_workflow_event(
+                        db,
+                        owner_id=user.id,
+                        workflow_id=execution.workflow_id,
+                        execution_id=execution.id,
+                        correlation_id=execution.correlation_id,
+                        event_type="step.completed",
+                        status="completed",
+                        step_id=step.step_key,
+                    )
                     _persist_progress(db, execution)
                     self._cancel_remaining(db, user, execution, step_rows)
                     return
@@ -979,6 +1172,16 @@ class WorkflowExecutionService:
                 record_step_context(db, user, execution, step)
                 record_execution_context(db, user, execution)
                 _step_audit(db, user, execution, step, "workflow.step_completed")
+                record_workflow_event(
+                    db,
+                    owner_id=user.id,
+                    workflow_id=execution.workflow_id,
+                    execution_id=execution.id,
+                    correlation_id=execution.correlation_id,
+                    event_type="step.completed",
+                    status="completed",
+                    step_id=step.step_key,
+                )
                 _persist_progress(db, execution)
                 if failure_target == step_id:
                     self._fail_execution(
@@ -1008,6 +1211,17 @@ class WorkflowExecutionService:
             record_step_context(db, user, execution, step)
             record_execution_context(db, user, execution)
             _step_audit(db, user, execution, step, "workflow.step_failed")
+            record_workflow_event(
+                db,
+                owner_id=user.id,
+                workflow_id=execution.workflow_id,
+                execution_id=execution.id,
+                correlation_id=execution.correlation_id,
+                event_type="step.failed",
+                status="failed",
+                step_id=step.step_key,
+                error_code=failure.code,
+            )
             if execution.error_code is None:
                 execution.error_code = failure.code
                 execution.error_message = failure.message
@@ -1292,6 +1506,16 @@ class WorkflowExecutionService:
         execution.run_started_at = None
         execution.heartbeat_at = now
         _audit(db, user, execution, "workflow.execution_paused")
+        record_workflow_event(
+            db,
+            owner_id=user.id,
+            workflow_id=execution.workflow_id,
+            execution_id=execution.id,
+            correlation_id=execution.correlation_id,
+            event_type="workflow.paused",
+            status="paused",
+            step_id=execution.checkpoint_data.get("waiting_approval_step"),
+        )
         db.commit()
 
     def _cancel_remaining(
@@ -1424,6 +1648,17 @@ class WorkflowExecutionService:
             execution.checkpoint_data = checkpoint
             _step_audit(db, user, execution, step, "workflow.step_approved")
             _audit(db, user, execution, "workflow.execution_approval_granted")
+            record_workflow_event(
+                db,
+                owner_id=user.id,
+                workflow_id=execution.workflow_id,
+                execution_id=execution.id,
+                correlation_id=execution.correlation_id,
+                event_type="workflow.resumed",
+                status="approved",
+                step_id=step_id,
+                approval_id=approval_request.id,
+            )
             db.commit()
             version = db.get(WorkflowVersion, execution.workflow_version_id)
             if version is None:
@@ -1512,19 +1747,49 @@ class WorkflowExecutionService:
                     BackgroundJob.workflow_execution_id == execution.id
                 )
             ).all()
+            revoke_job_keys: list[str] = []
             for job in jobs:
-                job.status = "cancelled"
-                job.error_code = "execution_cancelled"
-                job.error_message = "The execution was cancelled by its owner."
-            if jobs:
+                if job.status in {"queued", "running", "retrying"}:
+                    revoke_job_keys.append(job.job_key)
+                    job.status = "cancelled"
+                    job.error_code = "execution_cancelled"
+                    job.error_message = "The execution was cancelled by its owner."
+            _audit(db, user, execution, "workflow.execution_cancelled")
+            record_workflow_event(
+                db,
+                owner_id=user.id,
+                workflow_id=execution.workflow_id,
+                execution_id=execution.id,
+                correlation_id=execution.correlation_id,
+                event_type="workflow.cancelled",
+                status="cancelled",
+                error_code=execution.error_code,
+            )
+            db.commit()
+            if revoke_job_keys:
+                from celery.exceptions import CeleryError
+                from kombu.exceptions import OperationalError
+                import redis
+
                 from app.celery_app import celery_app
 
-                celery_app.control.revoke(
-                    [job.job_key for job in jobs],
-                    terminate=True,
-                )
-            _audit(db, user, execution, "workflow.execution_cancelled")
-            db.commit()
+                try:
+                    celery_app.control.revoke(revoke_job_keys, terminate=True)
+                except (
+                    CeleryError,
+                    OperationalError,
+                    redis.exceptions.RedisError,
+                    OSError,
+                ) as exc:
+                    logger.warning(
+                        "Workflow cancellation was persisted; worker revocation will rely on execution state.",
+                        extra={
+                            "workflow_id": str(execution.workflow_id),
+                            "execution_id": str(execution.id),
+                            "correlation_id": execution.correlation_id,
+                            "error_code": type(exc).__name__,
+                        },
+                    )
         return _execution_read(db, execution)
 
 
@@ -1644,6 +1909,18 @@ def recover_interrupted_executions(
                         else "workflow.step_interrupted"
                     ),
                 )
+                if not was_cancelled:
+                    record_workflow_event(
+                        db,
+                        owner_id=user.id,
+                        workflow_id=execution.workflow_id,
+                        execution_id=execution.id,
+                        correlation_id=execution.correlation_id,
+                        event_type="step.failed",
+                        status="failed",
+                        step_id=step.step_key,
+                        error_code=step.error_code,
+                    )
                 has_uncertain_step = True
             elif step.status in {"pending", "ready", "waiting_approval"}:
                 step.status = "cancelled" if was_cancelled else "skipped"
@@ -1695,6 +1972,17 @@ def recover_interrupted_executions(
         }
         execution.checkpoint_data = checkpoint
         _audit(db, user, execution, "workflow.execution_recovered")
+        if not was_cancelled:
+            record_workflow_event(
+                db,
+                owner_id=user.id,
+                workflow_id=execution.workflow_id,
+                execution_id=execution.id,
+                correlation_id=execution.correlation_id,
+                event_type="workflow.failed",
+                status="failed",
+                error_code=execution.error_code,
+            )
         recovered += 1
     if recovered:
         db.commit()

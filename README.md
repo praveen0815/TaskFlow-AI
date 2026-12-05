@@ -1,5 +1,5 @@
 
-TaskFlow AI is a workflow automation and multi-agent orchestration platform. The backend implements Phases 1-9: application and authentication foundations, workflow management and planning, the safe tool registry, durable execution, human approvals, bounded LangGraph multi-agent orchestration, and Redis/Celery background scheduling. Phase 11 adds the authenticated React dashboard, workflow library and visual editor, AI draft review, execution history, approvals, schedules, integration catalog, and profile settings.
+TaskFlow AI is a workflow automation and multi-agent orchestration platform. The backend implements Phases 1-9: application and authentication foundations, workflow management and planning, the safe tool registry, durable execution, human approvals, bounded LangGraph multi-agent orchestration, and Redis/Celery background scheduling. Phase 11 adds the authenticated React dashboard and workflow tools; Phase 12 adds persisted realtime events and live execution monitoring.
 Phase 10 adds owner-isolated workflow, execution, step and agent conversation memory, execution-history and prior-step retrieval, bounded context summarization, configurable retention, sensitive-value rejection, and explicit memory cleanup.
 
 ## Requirements
@@ -56,14 +56,17 @@ python -m pytest -c backend\pyproject.toml backend\tests
 Set-Location frontend
 npm run test
 npm run build
+npx playwright install chromium
+npm run test:e2e
 ```
 
-The frontend test command runs the API client tests with Vitest.
+`npm run test:e2e` runs Chromium browser flows with API responses mocked. Backend tests use in-memory SQLite and fake external services; neither suite replaces integration tests against PostgreSQL, Redis, a live Celery worker, or configured AI providers.
 
 ## API foundation
 
 - `GET /api/v1/health/live` — process liveness.
-- `GET /api/v1/health/ready` — PostgreSQL and Redis connectivity; responds with `503` when either dependency is unavailable.
+- `GET /api/v1/health/ready` — PostgreSQL, Redis, and Celery worker health; responds with `503` when a required dependency is unavailable.
+- `GET /api/v1/health/worker` — Celery worker health.
 - `POST /api/v1/auth/register` and `POST /api/v1/auth/login` — create an account or start a session. Responses include a short-lived bearer access token; the rotating refresh token is stored in an HttpOnly, SameSite=Strict cookie.
 - `POST /api/v1/auth/refresh` and `POST /api/v1/auth/logout` — rotate or revoke the refresh session. Revocation also invalidates its access tokens.
 - `GET /api/v1/auth/me` — current authenticated user.
@@ -72,10 +75,11 @@ The frontend test command runs the API client tests with Vitest.
 - `GET/PUT/DELETE /api/v1/workflows/{id}` — retrieve, versioned-update, or safely delete an owned workflow. Delete is refused for published workflows or workflows with execution history; archive them instead.
 - `POST /api/v1/workflows/{id}/archive`, `/duplicate`, and `/publish` — manage workflow lifecycle. Updates create a new definition snapshot; publishing locks that snapshot while future edits create a new draft version.
 - `GET /api/v1/workflows/{id}/versions` and `/versions/{version}` — browse paginated history and retrieve a specific version.
-- `POST /api/v1/workflows/{id}/executions` — start an authenticated execution of the currently published version. Supply `{"trigger_data": {...}}`; an optional `Idempotency-Key` header makes a repeated request return the original execution.
+- `POST /api/v1/workflows/{id}/executions` — queue an authenticated execution of the currently published version. Supply `{"trigger_data": {...}}`; an optional `Idempotency-Key` header makes a repeated request return the original execution.
 - `GET /api/v1/workflows/{id}/executions` and `/executions/{execution_id}` — list paginated execution history or retrieve an owned execution with its persisted step checkpoints.
 - `POST /api/v1/workflows/{id}/executions/{execution_id}/approval` — approve a paused checkpoint with `{"approved": true, "reason": "..."}` or reject it with `"approved": false`.
 - `POST /api/v1/workflows/{id}/executions/{execution_id}/cancel` — cancel an active, queued, or approval-paused execution.
+- `GET /api/v1/events/stream?execution_id={id}` — authenticated Server-Sent Events stream for an owned execution. Supports `Last-Event-ID` replay; payloads contain status and identifiers only, never tool inputs/outputs or error messages. Replace `execution_id` with an owned `workflow_id` to stream workflow lifecycle events.
 - `POST /api/v1/workflows/plan` — interpret a natural-language request, plan a declarative workflow with LangGraph and a configured OpenAI or Anthropic provider, validate the tool catalog and persist an unpublished draft for review.
 - `GET /api/v1/tools` — list tool metadata, permissions, risk, timeout, and availability.
 - `POST /api/v1/tools/{tool_name}/execute` — execute one authenticated, permission-checked registry tool; this does not execute a workflow.

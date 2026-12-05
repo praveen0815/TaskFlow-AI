@@ -2,7 +2,7 @@
 
 ## Phase boundary
 
-Phases 1-9 deliver the web/API foundation, persistence and authentication, versioned workflow management, AI planning, the safe tool registry, durable workflow execution, multi-agent orchestration, human approvals, and Redis/Celery scheduling. Phase 11 adds the authenticated React/TypeScript workspace UI. Realtime events and live external connectors remain deferred.
+Phases 1-9 deliver the web/API foundation, persistence and authentication, versioned workflow management, AI planning, the safe tool registry, durable workflow execution, multi-agent orchestration, human approvals, and Redis/Celery scheduling. Phase 11 adds the authenticated React/TypeScript workspace UI. Phase 12 adds persisted realtime execution events and live monitoring; external connectors remain deferred.
 Phase 10 adds owner-isolated workflow memory, execution and step context, agent conversation context, user-configurable retention and size limits, sensitive-context rejection, expiration, and cleanup.
 
 ## Component boundaries
@@ -15,12 +15,12 @@ Phase 10 adds owner-isolated workflow memory, execution and step context, agent 
 | Agent orchestration | Coordinate bounded agent roles and handoffs | Deferred |
 | Tool registry | Define tool contracts, permissions, risk, availability, and bounded execution | Seven safe built-ins, JSON Schema validation, permission checks, async timeouts, result normalization, audit hashes, and per-user execution records |
 | Tool integrations | Provide adapters to external services | Email, messaging, CRM, webhooks, external APIs, and document storage are declared as unavailable; adapter protocols are extension points only |
-| Execution engine | Run validated workflow steps, branches, retries, and cancellation | Published-version execution with durable step checkpoints, dependency scheduling, restricted conditions, registered-tool dispatch, timeouts, retries, failure branches, cancellation, idempotency, history, and stale-run recovery; runs inline in the API process |
+| Execution engine | Run validated workflow steps, branches, retries, and cancellation | Published-version execution with durable step checkpoints, dependency scheduling, restricted conditions, registered-tool dispatch, timeouts, retries, failure branches, cancellation, idempotency, history, and stale-run recovery; manual runs are queued to Celery |
 | Multi-agent orchestration | Coordinate planning, research, task, validation, and review handoffs | LangGraph coordinator state, typed agent inputs/outputs, bounded iteration and timeout controls, explicit handoffs, central-engine-only task dispatch, trace data, and agent audit records |
-| Background workers | Isolate long-running work from API requests | Celery Redis-backed workers, Celery beat schedule polling, persisted background job records, bounded retries, stable idempotency keys, and cancellation/recovery integration |
+| Background workers | Isolate long-running work from API requests | Celery Redis-backed workflow workers and schedule polling, persisted background job records, stable idempotency keys, cancellation integration, and worker health probes |
 | Workflow memory | Provide bounded, owner-isolated execution context | Workflow variables, execution and step context, agent conversation context, prior-step retrieval, configurable retention and size limits, sensitive-value rejection, and cleanup |
 | Approval management | Store approval requests and enforce sensitive-action gates | Approval steps persist a checkpoint and pause the execution; owners can approve or reject through the API |
-| Realtime events | Publish execution and approval state changes to clients | Deferred |
+| Realtime events | Publish execution and approval state changes to clients | Persisted, owner-scoped lifecycle events delivered through authenticated SSE with ordered replay and `Last-Event-ID` reconnection |
 | Data and infrastructure | PostgreSQL persistence and Redis-backed coordination/cache | PostgreSQL schema via Alembic; Redis-backed authentication rate limiting |
 | Frontend | Browser application, routes, reusable UI, and API access | Authenticated dashboard, workflow library and React Flow builder, AI draft review, execution history/details, approvals, schedules, tool catalog, profile settings, and responsive navigation |
 
@@ -54,11 +54,11 @@ flowchart LR
     Events --> Web
 ```
 
-The diagram describes service boundaries, not that every path is realtime. Phases 1-9 provide the backend services and workers; Phase 11 provides the corresponding browser interface. Execution details are refreshed from persisted API state (there is no realtime event stream), and external connectors remain unavailable unless a provider is configured.
+The event stream replays persisted lifecycle events over authenticated SSE and emits worker transitions as they commit; clients reconnect with the last event ID. Event schemas contain identifiers and status metadata only, not trigger data, tool inputs/outputs, or error messages.
 
 ## Phase 11 frontend contract
 
-The browser uses bearer access tokens in memory and the backend's HttpOnly refresh cookie for session restoration. Protected routes use the `/api/v1` auth, user, workflow, planning, execution, approval, schedule, and tool-catalog endpoints. Workflow definitions and lifecycle actions remain backend-authoritative; generated plans are shown as drafts for review before publication.
+The browser uses bearer access tokens in memory and the backend's HttpOnly refresh cookie for session restoration. Protected routes use the `/api/v1` auth, user, workflow, planning, execution, approval, schedule, tool-catalog, and event-stream endpoints. Workflow definitions and lifecycle actions remain backend-authoritative; generated plans are shown as drafts for review before publication.
 
 The visual editor maps Agent task to an available safe-tool action and Validation to a condition branch. End is a canvas-only marker. The current backend workflow-step schema persists action, condition, approval, delay, and notification steps only, so the UI does not claim that agent orchestration, validation as a distinct runtime type, or explicit end nodes are executable workflow steps. The integrations page shows registry availability without offering a fake connector setup flow; no connector configuration API exists yet.
 
@@ -87,7 +87,8 @@ The visual editor maps Agent task to an available safe-tool action and Validatio
 - Built-in tool permissions are seeded for registered safe tools. External connector metadata is unavailable by default, with no configured adapter or live side effect.
 - Workflow execution is allowed only for a published, non-archived workflow and uses the immutable published version even when a newer draft exists. Start, history, detail, approval, and cancellation operations are owner-scoped.
 - Execution starts accept an optional owner-scoped idempotency key. Step input/output, attempts, errors, branch outcomes, and approval checkpoints are persisted. Conditions use a restricted reference-and-JSON-literal grammar; no `eval`, generated code, shell execution, or unregistered tool dispatch is available.
-- The inline runner caps active execution time at five minutes and registered tool dispatch at 60 seconds. Delay/retry waits refresh execution heartbeats. Startup recovery fails queued/running records stale for 90 seconds, marks an uncertain running step failed, and does not replay it; stale cancelled executions with an in-flight step are reconciled as cancelled without replay. Approval-paused executions remain resumable.
+- The runner caps active execution time at five minutes and registered tool dispatch at 60 seconds. Manual executions are persisted before Celery dispatch; delay/retry waits refresh execution heartbeats. Startup recovery fails queued/running records stale for 90 seconds, marks an uncertain running step failed, and does not replay it; stale cancelled executions with an in-flight step are reconciled as cancelled without replay. Approval-paused executions remain resumable.
+- Lifecycle events are append-only and committed with their corresponding workflow, execution, approval, or step transition. Writers lock the owning workflow row before event insertion so concurrent transactions cannot commit sequence IDs out of replay order. SSE access verifies workflow ownership at connection time and every replay query is owner-scoped; stream connections rotate after 60 seconds and replay by increasing event ID.
 - Cancellation prevents future steps and interrupts delay/retry waits. A tool call already in progress may finish before the runner observes cancellation; future integrations must provide their own idempotency/compensation policy for side effects.
 - Document extraction accepts only base64-encoded user-provided UTF-8 TXT, Markdown, CSV, and JSON files, with a 5 MiB decoded limit; no filesystem paths or arbitrary code are accepted.
 - `notification.draft` stores an owner-scoped draft only. It does not send email or messaging.

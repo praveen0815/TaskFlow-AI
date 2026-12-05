@@ -6,7 +6,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import Engine
 
-from app.services.health import is_database_ready, is_redis_ready
+from app.services.health import is_database_ready, is_redis_ready, is_worker_ready
 
 router = APIRouter(prefix="/health", tags=["health"])
 
@@ -32,6 +32,7 @@ def readiness(request: Request) -> ReadinessResponse | JSONResponse:
     checks = {
         "database": "ok" if is_database_ready(engine) else "unavailable",
         "redis": "ok" if is_redis_ready(redis_client) else "unavailable",
+        "worker": "ok" if is_worker_ready() else "unavailable",
     }
     ready = all(status == "ok" for status in checks.values())
     response = ReadinessResponse(
@@ -39,5 +40,17 @@ def readiness(request: Request) -> ReadinessResponse | JSONResponse:
         checks=checks,
     )
     if not ready:
+        return JSONResponse(status_code=503, content=response.model_dump())
+    return response
+
+
+@router.get("/worker", response_model=ReadinessResponse)
+def worker_health() -> ReadinessResponse | JSONResponse:
+    healthy = is_worker_ready()
+    response = ReadinessResponse(
+        status="ready" if healthy else "not_ready",
+        checks={"worker": "ok" if healthy else "unavailable"},
+    )
+    if not healthy:
         return JSONResponse(status_code=503, content=response.model_dump())
     return response

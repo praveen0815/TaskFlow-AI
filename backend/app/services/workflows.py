@@ -14,6 +14,7 @@ from app.models import (
     WorkflowVersion,
 )
 from app.schemas.workflows import WorkflowDefinition, WorkflowRead
+from app.services.events import record_workflow_event
 
 
 def _record_workflow_event(
@@ -134,6 +135,13 @@ def create_workflow(
     )
     db.add(version)
     _record_workflow_event(db, user, workflow, "workflow.created")
+    record_workflow_event(
+        db,
+        owner_id=user.id,
+        workflow_id=workflow.id,
+        event_type="workflow.created",
+        status="created",
+    )
     db.flush()
     result = _workflow_read(workflow, version)
     db.commit()
@@ -285,6 +293,13 @@ def publish_workflow(db: Session, user: User, workflow_id: UUID) -> WorkflowRead
         version.published_at = datetime.now(timezone.utc)
         workflow.published_version = workflow.current_version
         _record_workflow_event(db, user, workflow, "workflow.published")
+        record_workflow_event(
+            db,
+            owner_id=user.id,
+            workflow_id=workflow.id,
+            event_type="workflow.published",
+            status="published",
+        )
         db.flush()
     result = _workflow_read(workflow, version)
     db.commit()

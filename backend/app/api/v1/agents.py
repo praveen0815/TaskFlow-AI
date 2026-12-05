@@ -8,6 +8,7 @@ from app.api.dependencies import get_current_user, get_db
 from app.models import AuditLog, User
 from app.schemas.orchestration import (
     AgentOutput,
+    HandoffTrace,
     OrchestrationRequest,
     OrchestrationResponse,
 )
@@ -17,6 +18,7 @@ from app.services.planning.providers import create_planning_provider
 from app.services.planning.graph import WorkflowPlanningGraph
 from app.services.workflows import get_workflow
 from app.services.context import record_agent_context
+from app.services.events import correlation_id_for, record_workflow_event
 
 
 router = APIRouter(prefix="/agents", tags=["agents"])
@@ -72,6 +74,23 @@ async def orchestrate(
         )
         db.commit()
 
+    def publish_handoff(handoff: HandoffTrace) -> None:
+        if payload.workflow_id is None:
+            return
+        record_workflow_event(
+            db,
+            owner_id=user.id,
+            workflow_id=payload.workflow_id,
+            correlation_id=correlation_id_for(trace_id),
+            event_type="agent.handoff",
+            status=handoff.status,
+            agent_execution_id=correlation_id_for(trace_id),
+            agent_role=handoff.to_agent,
+            from_agent=handoff.from_agent,
+            to_agent=handoff.to_agent,
+        )
+        db.commit()
+
     async def task_runner(workflow_id, trigger_data, idempotency_key):
         execution = await WorkflowExecutionService(
             request.app.state.tool_registry,
@@ -89,6 +108,7 @@ async def orchestrate(
         tool_catalog=request.app.state.tool_registry.available_catalog(),
         task_runner=task_runner,
         audit=audit,
+        handoff=publish_handoff,
     )
     result = await orchestrator.run(payload)
     execution_id = result.workflow_execution_id
